@@ -1,96 +1,190 @@
-# DXNN® - DEEPX NPU SDK (DX-AS: DEEPX All Suite)
+# DEEPX Docker Image Local Build Guide (ARM aarch64)
+> **Environment:** Verified on Ubuntu 20.04 (Rockchip RK3588, 8GB RAM)
 
-**DX-AS (DEEPX All Suite)** is an integrated environment of frameworks and tools that enables inference and compilation of AI models using DEEPX devices. Users can build the integrated environment by installing individual tools, but DX-AS maintains optimal compatibility by aligning the versions of the individual tools.
+## Prerequisites
 
-![](./docs/source/resources/deepx_dxnn_sdk_simple.png)
-![](./docs/source/img/dxnn-workflow.png)
+### Required HW
+- DEEPX NPU: DX-M1 or DX-H1 or DX-M1M
+- ARM64 board with at least 8GB RAM
 
----
+### Required SW
+- Install Docker:
+  ```bash
+  curl -fsSL https://get.docker.com -o get-docker.sh
+  sudo sh get-docker.sh
+  sudo usermod -aG docker $USER
+  reboot
+  ```
+- Required packages:
+  ```bash
+  sudo apt install dkms
+  ```
+  > Note: kernel-header must be installed
 
-## Quick Guide
+- Download required packages
+  ```bash
+  wget "https://cs.deepx.ai/_deepx_fae_archive/docker/docker-env-v2.1.0.tar.gz"
+  ```
 
-The DEEPX SDK is primarily divided into two key parts.
+## Build
 
-The first is the **AI Model Compile Environment** part, which **transforms your AI model** into an optimized format for efficient execution on the DEEPX NPU.
+### Step 1. Extract the downloaded `docker-env-v2.1.0.tar.gz`
+- Create a `dx-all-suite` directory and extract `docker-env-v2.1.0.tar.gz` to `dx-all-suite`
+  ```bash
+  mkdir -p ~/dx-all-suite
+  tar xzvf docker-env-v2.1.0.tar.gz -C ~/dx-all-suite
+  cd ~/dx-all-suite
+  ```
 
-The second is the **AI Model Runtime Environment** part, which **executes the compiled AI model on the actual DEEPX NPU hardware** to generate results
+### Step 2. Configure Swap Space (Prevent OOM)
+- Create 8GB swap file to prevent Out-of-Memory during compilation
+  ```bash
+  sudo swapoff -a
+  sudo rm -f /swapfile
+  sudo fallocate -l 8G /swapfile
+  sudo chmod 600 /swapfile
+  sudo mkswap /swapfile
+  sudo swapon /swapfile
+  echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+  ```
+- Verify
+  ```bash
+  free -h
+  # Expected results:
+  #   Swap:  8.0Gi
+  ```
+  > Note: On 8GB ARM boards, the default parallel compilation will cause system freeze due to OOM.
 
-With just an ONNX-format AI model and your applications source code, you can harness the full power of the DEEPX NPU by using the DEEPX SDK (highlighted in blue) to run your AI model quickly and efficiently
+### Step 3. Modify Dockerfile to Limit Parallel Compilation
+- Edit `docker/Dockerfile.dx-runtime`, add the following lines after `ENV PATH`:
+  ```dockerfile
+  ARG DEBIAN_FRONTEND=noninteractive
+  ENV PATH="/usr/local/bin:${PATH}"
 
-By using DX-Allsuite, you can set up both components seamlessly, without managing them individually.
+  # Limit parallel compilation to avoid OOM on low-memory systems
+  ENV CMAKE_BUILD_PARALLEL_LEVEL=2
+  ENV MAKEFLAGS="-j2"
+  ```
+  > Note: Adjust based on your system RAM:
+  > - 8GB RAM: use `-j2` or `-j3`
+  > - 12GB RAM: use `-j4`
+  > - 16GB+ RAM: use `-j6` or `-j8`
 
-You can install each part independently as needed. For instance, set up only the **AI Model Compile Environment on your compiler platform**, and only the **AI Model Runtime Environment on the deployment platform**.
+### Step 4. Install NPU kernel driver
+- Install NPU kernel driver
+  ```bash
+  sudo dpkg -i ~/dx-all-suite/dxrt-driver-dkms_1.8.0-2_all.deb
+  ```
+- Verify
+  ```bash
+  lsmod | grep dxrt
+  # Expected results:
+  #   dxrt_driver    53248  8
+  #   dx_dma        495616  33  dxrt_driver
+  ```
 
+### Step 5. Build Docker Image
+- Build the dx-runtime image (example: Ubuntu 20.04)
+  ```bash
+  sudo ./docker_build.sh --target=dx-runtime --ubuntu_version=20.04 --no-cache
+  ```
+- Available options:
+  - `--ubuntu_version=18.04` / `20.04` / `22.04` / `24.04`
+  - `--debian_version=11` / `12`
+  - `--no-cache` - Clean build without cache
 
-![](./docs/source/img/dx-as.png)
-![](./docs/source/img/dx-as2.png)
+- Verify
+  ```bash
+  docker images | grep dx-runtime
+  # Expected results:
+  #   REPOSITORY   TAG            IMAGE ID       CREATED        SIZE
+  #   dx-runtime   ubuntu-20.04   xxxxxxxxxxxx   5 minutes ago  4.7GB
+  ```
 
----
+### Step 6. Stop Host dxrtd Service
+- Before running the container, stop the host dxrtd service
+  ```bash
+  sudo systemctl stop dxrt.service
+  ```
+  > Note: Only one dxrtd instance can run at a time. The container will start its own dxrtd service.
 
-## DX-AS (DEEPX All Suite) Environments and Installation Guide
+### Step 7. Run Docker Container
+- Run the container using the provided script
+  ```bash
+  ./docker_run.sh --target=dx-runtime --ubuntu_version=20.04
+  ```
+- Verify
+  ```bash
+  docker ps
+  # Expected results:
+  #   CONTAINER ID   IMAGE                     COMMAND                  CREATED         STATUS         PORTS     NAMES
+  #   c56979dc37a8   dx-runtime:ubuntu-20.04   "/usr/local/bin/dxrtd"   7 seconds ago   Up 6 seconds             dx-runtime-ubuntu-20.04
+  ```
 
-### [AI Model Compile Environment](https://github.com/DEEPX-AI/dx-compiler) (Compiler Platform)
+### Step 8. Flash the latest NPU FW image
+- Update the NPU firmware to the latest version
+  ```bash
+  docker exec -i dx-runtime-ubuntu-20.04 bash -c 'dxrt-cli -u /deepx/workspace/dx_fw/m1/latest/mdot2/fw.bin'
+  ```
+- Verify
+  ```bash
+  docker exec -i dx-runtime-ubuntu-20.04 bash -c 'dxrt-cli -s | grep FW'
+  # Expected results:
+  #   * FW version : v2.4.0
+  ```
 
-**Purpose**  
-  - Must be installed on the Host machine that will perform the compilation (converting) of ONNX models to our proprietary DXNN (DEEPX format).  
+## Usage
 
-**Core Components**
-  - DX-COM: Converts ONNX models into highly optimized, NPU-ready binaries.
+### Run models
+- Example for testing models
+  ```bash
+  docker exec -i dx-runtime-ubuntu-20.04 bash -c 'run_model -m /deepx/workspace/res/models/models-2_1_0/YOLOV5S_1.dxnn'
+  ```
 
-**Flexibility & Support**
-  - OS: Compatible with Debian-based Linux (Ubuntu 20.04, 22.04, 24.04)
-  - Architecture: Supports x86_64 only
+### Enter the running container
+- Open an interactive terminal inside the container
+  ```bash
+  docker exec -it dx-runtime-ubuntu-20.04 bash
+  ```
 
-**Easy Installation**
-  - Our single script automates the full setup process
-  - All DX-Compiler components are ready to use upon completion.
+### Stop Docker Container
+- To stop and remove the container, run the termination script:
+  ```bash
+  ~/dx-all-suite/docker_down.sh --all
+  ```
 
+### Export Docker Image (Optional)
+- Export the image for distribution to other machines
+  ```bash
+  docker save -o dx-runtime_ubuntu-20.04-aarch64.tar dx-runtime:ubuntu-20.04
+  ```
+- Load on target machine
+  ```bash
+  docker load -i dx-runtime_ubuntu-20.04-aarch64.tar
+  ```
 
-**You can install dx-compiler by following the instructions at this [LINK](https://github.com/DEEPX-AI/dx-all-suite/blob/staging/docs/source/installation.md#local-installation).**
+## Troubleshooting
 
+### dxrtd Service Conflict - Host
+- **Error:** `dxrtd (DX-RT Service) is already running on the HOST`
+- **Solution:** Stop the host dxrtd service before running container
+  ```bash
+  sudo systemctl stop dxrt.service
+  ```
 
-### [AI Model Runtime Environment](https://github.com/DEEPX-AI/dx-runtime) (Deployment Platform)
+### dxrtd Service Conflict - Container
+- **Error:** `dxrtd is already running on the container 'dx-runtime-ubuntu-XX.XX'`
+- **Solution:** Stop the existing container before starting a new one
+  ```bash
+  # Option 1: Stop specific container
+  docker stop dx-runtime-ubuntu-20.04
+  
+  # Option 2: Stop all dx-runtime containers
+  ~/dx-all-suite/docker_down.sh --all
+  ```
+  > Note: Only one dxrtd instance can run at a time across host and containers
 
-**Purpose**  
-  - Must be installed on the Target system where the DEEPX M1 M.2 module is attached and the DEEPX AI model (.dxnn) will be executed.  
-
-**Core Components**
-  - DX-RT & DX-FW & NPU Driver: Foundational software for NPU control
-  - DX-APP: C++ and Python examples to jump-start your projects
-  - DX-Stream: GStreamer integration for seamless multimedia pipelines
-
-**Flexibility & Support**
-  - OS: Compatible with Debian-based Linux (Ubuntu 20.04, 22.04, 24.04)
-  - Architecture: Supports both x86_64 and arm64
-
-**Easy Installation**
-  - Our script automates the entire process
-  - One-time reboot is required after installation to finalize the NPU Driver setup
-
-**You can install dx-runtime by following the instructions at this [LINK](https://github.com/DEEPX-AI/dx-all-suite/blob/staging/docs/source/installation.md#install-dx-runtime-environment).**
-
----
-
-## Documentation
-
-For detailed guides on running demo applications and templates, refer to the following documents:
-
-### Introduction
-[Link](docs/source/index.md)
-
-### Installation Guide
-[Link](docs/source/installation.md)
-
-### Getting Started
-[Link](docs/source/getting-started.md)
-
-### Version Compatibility
-[Link](docs/source/version_compatibility.md)
-
-### FAQ
-[Link](docs/source/faq.md)
-
-### Make Docuemtment
-[Link](docs/make_docs.md)
-
----
+### OOM During Compilation
+- **Error:** System freezes during docker build
+- **Solution:** Ensure Step 2 (Swap) and Step 3 (Parallel limit) are completed
+  > Note: For 8GB RAM systems, use `-j2` or `-j3`. For 16GB+, use `-j4` or higher

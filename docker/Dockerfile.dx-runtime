@@ -14,6 +14,10 @@ RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ >/etc/timezone
 ARG DEBIAN_FRONTEND=noninteractive
 ENV PATH="/usr/local/bin:${PATH}"
 
+# Limit parallel compilation to avoid OOM on low-memory systems (e.g., 8GB ARM boards)
+ENV CMAKE_BUILD_PARALLEL_LEVEL=4
+ENV MAKEFLAGS="-j4"
+
 ### update apt repo
 RUN apt-get update && apt-get install -y \
     software-properties-common
@@ -28,6 +32,9 @@ RUN if [ "${BASE_IMAGE_NAME}" = "ubuntu" ]; then \
 RUN apt-get update && apt-get install -y \
         tzdata \
         git vim sudo \
+        curl \
+        ca-certificates \
+        gnupg \
         libva-dev \
         pciutils \
         kmod \
@@ -78,10 +85,7 @@ RUN set -x && \
         echo "Supported OS: ${BASE_IMAGE_NAME} $(lsb_release -rs)" && \
         apt-get update && \
         if [ "${BASE_IMAGE_NAME}" = "ubuntu" ]; then \
-            echo "Adding deadsnakes PPA for Ubuntu..." && \
-            apt-get install -y software-properties-common gnupg gpg-agent ca-certificates && \
-            add-apt-repository -y ppa:deadsnakes/ppa || echo "PPA add failed, continuing..." && \
-            apt-get update || true; \
+            echo "Skipping deadsnakes PPA setup (avoid GPG key issues during build)"; \
         fi && \
         echo "Checking if python${PY_MAJOR_MINOR} packages are available via apt..." && \
         MAIN_PKG=$(apt-cache search "^python${PY_MAJOR_MINOR}$" 2>/dev/null | grep -c "^python${PY_MAJOR_MINOR} " || echo "0") && \
@@ -121,7 +125,7 @@ RUN set -x && \
             tar xzf Python-${TARGET_INSTALL_PY_VERSION}.tgz && \
             cd Python-${TARGET_INSTALL_PY_VERSION} && \
             ./configure --enable-optimizations && \
-            make -j$(nproc) && \
+            make -j${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)} && \
             make altinstall && \
             cd .. && \
             rm -rf Python-${TARGET_INSTALL_PY_VERSION}* && \
@@ -206,8 +210,8 @@ RUN rm -rf /deepx/dx-runtime/dx_stream/util && \
 WORKDIR /deepx
 
 RUN apt-get update && \
-    apt-get install -y \
-    vim fim && \
+    apt-get --fix-broken install -y || true && \
+    apt-get install -y vim && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
